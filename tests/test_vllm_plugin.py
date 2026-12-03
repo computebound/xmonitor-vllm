@@ -517,6 +517,8 @@ def test_vllm_guard_proxy_progressive_sse_midstream_abort_parity():
 
 
 def test_vllm_cli_env_extraction():
+    from xmonitor.serving.vllm_runtime import compute_isolated_vllm_cache_root
+
     env = _extract_xmonitor_env([
         "Qwen/Qwen3-4B",
         "--xmonitor-checkpoint", "/path/to/pack.pt",
@@ -529,6 +531,16 @@ def test_vllm_cli_env_extraction():
     assert env["XMONITOR_LAYERS"] == "15,31,39,47,63"
     assert env["XMONITOR_STREAM_INTERVAL"] == "16"
     assert env["XMONITOR_ABORT_PROBE"] == "reward_hack_code_linear"
+
+    c1 = compute_isolated_vllm_cache_root(
+        XMonitorVLLMConfig(enabled=True, checkpoint="/a.pt", layers="1,2"), base_cache_root="/tmp/vcache"
+    )
+    c2 = compute_isolated_vllm_cache_root(
+        XMonitorVLLMConfig(enabled=True, checkpoint="/a.pt", layers="3,4"), base_cache_root="/tmp/vcache"
+    )
+    assert c1.startswith("/tmp/vcache/xmonitor/xm_")
+    assert c1 != c2
+    assert compute_isolated_vllm_cache_root(XMonitorVLLMConfig(enabled=True), base_cache_root=c1) == c1
 
 
 @pytest.mark.skipif(

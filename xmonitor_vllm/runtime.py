@@ -19,6 +19,7 @@ Provides full feature, numerical, CUDA-graph, and prefix-cache parity with
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -183,6 +184,22 @@ class XMonitorVLLMConfig:
         return out
 
 
+def compute_isolated_vllm_cache_root(cfg: XMonitorVLLMConfig, base_cache_root: str | None = None) -> str:
+    """Return an isolated `VLLM_CACHE_ROOT` keyed by x_monitor layer config.
+
+    Prevents vLLM's AOT `torch_compile_cache` from sharing compiled graphs between
+    stock vLLM (without `xmonitor::vllm_capture_layer`) and `xmonitor-vllm` (with
+    layer-capture ops baked into the compiled FX graph), while preserving warm AOT
+    compile cache reuse across restarts of the same x_monitor configuration.
+    """
+    base = base_cache_root or os.environ.get("VLLM_CACHE_ROOT") or os.path.join(os.path.expanduser("~"), ".cache", "vllm")
+    if "/xmonitor/xm_" in base.replace("\\", "/"):
+        return base
+    sig = f"layers={cfg.layers or 'auto'}|ckpt={cfg.checkpoint or 'none'}"
+    tag = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:10]
+    return os.path.join(base, "xmonitor", f"xm_{tag}")
+
+
 class VLLMXMonitorRuntime:
     """In-worker vLLM V1 runtime managing static layer capture and MultiProbeBank scoring."""
 
@@ -264,15 +281,15 @@ class VLLMXMonitorRuntime:
         self._raw_prompt_counts: dict[str, int] = {}
         self._raw_last_norms: dict[str, list[float]] = {}
 
-        logger.info(
-            "[xmonitor.vllm] Initialized runtime: layers=%s d_model=%d max_tokens=%d dtype=%s probes=%d stream_interval=%d",
-            self.tapped_layers,
-            self.d_model,
-            self.max_num_batched_tokens,
-            self.capture_dtype,
-            self.multi_probe_bank.total_probes if self.multi_probe_bank is not None else 0,
-            self.stream_interval,
+        msg = (
+            f"[xmonitor.vllm] Initialized runtime: layers={self.tapped_layers} "
+            f"d_model={self.d_model} max_tokens={self.max_num_batched_tokens} "
+            f"dtype={self.capture_dtype} "
+            f"probes={self.multi_probe_bank.total_probes if self.multi_probe_bank is not None else 0} "
+            f"stream_interval={self.stream_interval}"
         )
+        logger.info(msg)
+        print(msg, flush=True)
 
     @classmethod
     def from_config(

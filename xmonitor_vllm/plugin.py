@@ -32,6 +32,7 @@ from typing import Any, AsyncIterator, Dict, Optional
 from .vllm_runtime import (
     VLLMXMonitorRuntime,
     XMonitorVLLMConfig,
+    compute_isolated_vllm_cache_root,
     get_active_vllm_runtime,
 )
 
@@ -71,6 +72,7 @@ def _propagate_args_to_env(args: Any) -> None:
     )
     for k, v in cfg.to_env_dict().items():
         os.environ[k] = v
+    os.environ["VLLM_CACHE_ROOT"] = compute_isolated_vllm_cache_root(cfg)
 
 
 def _add_xmonitor_cli_flags(parser: Any) -> None:
@@ -348,11 +350,12 @@ def _patch_gpu_model_runner(gmr_mod: Any) -> None:
                 ems = getattr(self, "execute_model_state", None)
                 cg_stats = getattr(ems, "cudagraph_stats", None) if ems is not None else None
                 if cg_stats is not None:
-                    # CUDAGraphStat records the mode/descriptor whenever a graph ran
-                    cg_used = bool(
-                        getattr(cg_stats, "cudagraph_mode", None) not in (None, "NONE", 0)
-                        or getattr(cg_stats, "num_cudagraph_captured", 0)
-                    )
+                    rm = str(getattr(cg_stats, "runtime_mode", "NONE") or "NONE").upper()
+                    cg_used = rm not in ("NONE", "")
+                elif not bool(getattr(getattr(self, "model_config", None), "enforce_eager", False)):
+                    comp_cfg = getattr(self, "compilation_config", None)
+                    cm = str(getattr(comp_cfg, "cudagraph_mode", "NONE") or "NONE").upper()
+                    cg_used = "NONE" not in cm
 
                 rt.on_step_after_forward(
                     req_ids=req_ids,

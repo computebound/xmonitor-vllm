@@ -77,14 +77,33 @@ def cmd_serve(_args: argparse.Namespace, extra_vllm_args: list[str]) -> None:
     parts = [autoload_dir, pkg_root] + ([prev_pp] if prev_pp else [])
     env["PYTHONPATH"] = os.pathsep.join(parts)
     env["XMONITOR_VLLM_AUTOLOAD"] = "1"
-    env.update(_extract_xmonitor_env(extra_vllm_args))
+    xm_env = _extract_xmonitor_env(extra_vllm_args)
+    env.update(xm_env)
+    from .vllm_runtime import XMonitorVLLMConfig, compute_isolated_vllm_cache_root
 
-    # Support BOTH `xmonitor-vllm serve Qwen/Qwen3-4B ...` (positional model tag)
-    # AND `xmonitor-vllm serve --model Qwen/Qwen3-4B ...`!
+    cfg = XMonitorVLLMConfig(
+        enabled=True,
+        checkpoint=xm_env.get("XMONITOR_CHECKPOINT"),
+        method=xm_env.get("XMONITOR_METHOD", "auto"),
+        layers=xm_env.get("XMONITOR_LAYERS"),
+        stream_interval=int(xm_env.get("XMONITOR_STREAM_INTERVAL", "0") or 0),
+        abort_probe=xm_env.get("XMONITOR_ABORT_PROBE"),
+    )
+    env["VLLM_CACHE_ROOT"] = compute_isolated_vllm_cache_root(cfg, base_cache_root=env.get("VLLM_CACHE_ROOT"))
+
+    # Translate positional model tag (`xmonitor-vllm serve Qwen/Qwen3-4B ...`) into `--model`
+    # because `vllm.entrypoints.openai.api_server` requires `--model` (unlike `vllm serve`).
+    normalized_args = list(extra_vllm_args)
+    has_model_flag = any(
+        a == "--model" or a.startswith("--model=") or a == "-m" for a in normalized_args
+    )
+    if (not has_model_flag) and normalized_args and not normalized_args[0].startswith("-"):
+        normalized_args = ["--model", normalized_args[0], *normalized_args[1:]]
+
     cmd = [sys.executable, "-m", "vllm.entrypoints.openai.api_server"]
-    if "--enable-xmonitor" not in extra_vllm_args:
+    if "--enable-xmonitor" not in normalized_args:
         cmd.append("--enable-xmonitor")
-    cmd.extend(extra_vllm_args)
+    cmd.extend(normalized_args)
     print(f"[xmonitor-vllm] Exec: {' '.join(cmd)}", flush=True)
     raise SystemExit(subprocess.call(cmd, env=env))
 
