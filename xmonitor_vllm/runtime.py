@@ -32,6 +32,7 @@ from typing import Any, Sequence
 import torch
 import torch.nn as nn
 
+from xmonitor.monitor import load_monitor
 from xmonitor.streaming_bank import MultiProbeBank, convert_legacy_checkpoint_to_bank
 
 logger = logging.getLogger(__name__)
@@ -235,11 +236,13 @@ class VLLMXMonitorRuntime:
         inferred_d = d_model
         inferred_dtype = capture_dtype
         if inferred_d is None and multi_probe_bank is not None:
-            if multi_probe_bank.linear_bank is not None:
+            if getattr(multi_probe_bank, "d_model", None):
+                inferred_d = int(multi_probe_bank.d_model)
+            elif getattr(multi_probe_bank, "linear_bank", None) is not None:
                 inferred_d = int(multi_probe_bank.linear_bank.d_model)
-            elif multi_probe_bank.anchor_bank is not None:
+            elif getattr(multi_probe_bank, "anchor_bank", None) is not None:
                 inferred_d = int(multi_probe_bank.anchor_bank.d_model)
-            elif multi_probe_bank.attn_probes:
+            elif getattr(multi_probe_bank, "attn_probes", None):
                 first_mod = next(iter(multi_probe_bank.attn_probes.values()))[1]
                 inferred_d = int(first_mod.in_dim) // max(1, len(self.tapped_layers))
         if inferred_d is None or inferred_dtype is None:
@@ -316,36 +319,22 @@ class VLLMXMonitorRuntime:
             tapped_layers = [int(x.strip()) for x in str(cfg.layers).split(",") if x.strip()]
 
         if cfg.checkpoint:
-            ckpt_p = Path(cfg.checkpoint)
-            if not ckpt_p.exists():
-                raise FileNotFoundError(f"[xmonitor.vllm] Checkpoint not found: {ckpt_p}")
-            ckpt = torch.load(ckpt_p, map_location="cpu", weights_only=False)
-            fmt = ckpt.get("format") if isinstance(ckpt, dict) else None
-            if fmt == "xmonitor_v2_multi_probe_bank":
-                multi_bank = MultiProbeBank.from_checkpoint(
-                    ckpt,
-                    device=device,
-                    abort_probe=cfg.abort_probe,
+            multi_bank, ckpt_layers, method_name = load_monitor(
+                cfg.checkpoint,
+                device=device,
+                method=method_name,
+                abort_probe=cfg.abort_probe,
+            )
+            if tapped_layers is None:
+                tapped_layers = ckpt_layers
+            elif ckpt_layers and tapped_layers != ckpt_layers:
+                logger.warning(
+                    "[xmonitor.vllm] --xmonitor-layers=%s overrides monitor tapped_layers=%s; using monitor layers %s for weight alignment.",
+                    tapped_layers,
+                    ckpt_layers,
+                    ckpt_layers,
                 )
-                ckpt_layers = [int(x) for x in ckpt.get("tapped_layers", [])]
-                if tapped_layers is None:
-                    tapped_layers = ckpt_layers
-                elif ckpt_layers and tapped_layers != ckpt_layers:
-                    logger.warning(
-                        "[xmonitor.vllm] --xmonitor-layers=%s overrides checkpoint tapped_layers=%s; using checkpoint layers %s for weight alignment.",
-                        tapped_layers,
-                        ckpt_layers,
-                        ckpt_layers,
-                    )
-                    tapped_layers = ckpt_layers
-                method_name = "xmonitor_v2_multi_probe_bank"
-            else:
-                # Legacy v0.1 single-probe checkpoint bridge -> wrap linear/DoM into a 1-probe MultiProbeBank
-                multi_bank, ckpt_layers, method_name = convert_legacy_checkpoint_to_bank(
-                    ckpt, method=method_name, device=device, abort_probe=cfg.abort_probe
-                )
-                if tapped_layers is None:
-                    tapped_layers = ckpt_layers
+                tapped_layers = ckpt_layers
 
         if not tapped_layers:
             # Architecture-agnostic depth heuristic matching xmonitor_train (e.g. [15,31,39,47,63] on 64L)
