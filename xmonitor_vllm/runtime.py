@@ -32,7 +32,7 @@ from typing import Any, Sequence
 import torch
 import torch.nn as nn
 
-from .streaming_bank import MultiProbeBank
+from ...streaming_bank import MultiProbeBank, convert_legacy_checkpoint_to_bank
 
 logger = logging.getLogger(__name__)
 
@@ -341,7 +341,7 @@ class VLLMXMonitorRuntime:
                 method_name = "xmonitor_v2_multi_probe_bank"
             else:
                 # Legacy v0.1 single-probe checkpoint bridge -> wrap linear/DoM into a 1-probe MultiProbeBank
-                multi_bank, ckpt_layers, method_name = _convert_legacy_checkpoint_to_bank(
+                multi_bank, ckpt_layers, method_name = convert_legacy_checkpoint_to_bank(
                     ckpt, method=method_name, device=device, abort_probe=cfg.abort_probe
                 )
                 if tapped_layers is None:
@@ -669,53 +669,5 @@ class VLLMXMonitorRuntime:
         }
 
 
-def _convert_legacy_checkpoint_to_bank(
-    ckpt: dict[str, Any],
-    *,
-    method: str,
-    device: str | torch.device,
-    abort_probe: str | None = None,
-) -> tuple[MultiProbeBank, list[int], str]:
-    """Bridge legacy v0.1 DoM / linear checkpoints into `MultiProbeBank` so vLLM serves them seamlessly."""
-    from .streaming_bank import FusedLinearProbeBank, ProbeSpec
-
-    # Support either direct `{tapped_layers, weight, bias}` or bundled `{methods: {name: ...}}`
-    entry = ckpt
-    chosen = method
-    if isinstance(ckpt.get("methods"), dict):
-        methods = ckpt["methods"]
-        if method == "auto" or method not in methods:
-            chosen = next(iter(methods.keys()))
-        entry = methods[chosen]
-
-    layers = [int(x) for x in (entry.get("tapped_layers") or ckpt.get("tapped_layers") or [])]
-    w_raw = entry.get("weights") if entry.get("weights") is not None else entry.get("w")
-    if w_raw is None:
-        raise ValueError(
-            f"[xmonitor.vllm] Checkpoint format not recognized as xmonitor_v2_multi_probe_bank "
-            f"and no linear/DoM weights found under method={chosen!r}."
-        )
-    w = torch.as_tensor(w_raw, dtype=torch.float32)
-    if w.ndim == 2:
-        w = w.unsqueeze(-1)  # [L, d, 1]
-    elif w.ndim == 1:
-        w = w.view(max(1, len(layers)), -1, 1)
-    b = torch.as_tensor([float(entry.get("bias", 0.0))], dtype=torch.float32)
-    spec = ProbeSpec(
-        name=str(chosen if chosen != "auto" else "legacy_probe"),
-        category="misalignment",
-        kind="dom",
-        pooling=str(entry.get("pooling", "mean")),
-        platt_a=float(entry.get("platt_a", 1.0)),
-        platt_b=float(entry.get("platt_b", 0.0)),
-        tau_warn=float(entry.get("tau_warn", 0.30)),
-        tau_alert=float(entry.get("tau_alert", 0.50)),
-    )
-    lin_bank = FusedLinearProbeBank([spec], w, b, device=device)
-    bank = MultiProbeBank(
-        tapped_layers=layers,
-        linear_bank=lin_bank,
-        abort_probe=abort_probe,
-        device=device,
-    )
-    return bank, layers, spec.name
+# Backward-compatible alias (shared implementation now lives in `xmonitor.serving.streaming_bank`)
+_convert_legacy_checkpoint_to_bank = convert_legacy_checkpoint_to_bank

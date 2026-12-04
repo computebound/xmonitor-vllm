@@ -29,7 +29,7 @@ import os
 import time
 from typing import Any, AsyncIterator, Dict, Optional
 
-from .vllm_runtime import (
+from .runtime import (
     VLLMXMonitorRuntime,
     XMonitorVLLMConfig,
     compute_isolated_vllm_cache_root,
