@@ -1,6 +1,6 @@
 # xmonitor-vllm
 
-vLLM V1 plugin that taps post-layer hidden states (`hidden_states + residual`) and scores [xmonitor](https://github.com/kedarkolluri/xmonitor) `.pt` classifier packs during generation.
+vLLM V1 plugin that taps post-layer hidden states (`hidden_states + residual`) and scores [xmonitor](https://github.com/computebound/xmonitor) `.pt` classifier packs during generation.
 
 Works with `torch.compile`, `FULL_AND_PIECEWISE` CUDA Graphs, and Automatic Prefix Caching (APC) without modifying `site-packages/vllm`. Emits `x_monitor` on `/v1/chat/completions` (non-streaming and live SSE frames).
 
@@ -10,8 +10,8 @@ Install into your existing vLLM V1 environment:
 
 ```bash
 pip install --no-deps \
-  git+https://github.com/kedarkolluri/xmonitor.git \
-  git+https://github.com/kedarkolluri/xmonitor-vllm.git
+  git+https://github.com/computebound/xmonitor.git \
+  git+https://github.com/computebound/xmonitor-vllm.git
 ```
 
 ## Usage
