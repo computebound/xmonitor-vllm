@@ -32,7 +32,7 @@ from typing import Any, Sequence
 import torch
 import torch.nn as nn
 
-from ...streaming_bank import MultiProbeBank, convert_legacy_checkpoint_to_bank
+from xmonitor.streaming_bank import MultiProbeBank, convert_legacy_checkpoint_to_bank
 
 logger = logging.getLogger(__name__)
 

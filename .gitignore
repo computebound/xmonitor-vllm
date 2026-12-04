@@ -1,0 +1,26 @@
+# Local environments & caches
+.venv/
+representation-gates-hacking/eval_harbor/.venv/
+representation-gates-hacking/eval_harbor/runs/
+representation-gates-hacking/eval_harbor/upstream/
+representation-gates-hacking/eval_harbor/tasks_real/
+*.egg-info/
+.pytest_cache/
+__pycache__/
+*.pyc
+.DS_Store
+
+# External repos & large downloaded raw data / weight tensors (>100MB)
+external/
+representation-gates-hacking/data/impossiblebench_qwen3.8/
+representation-gates-hacking/data/swebench_qwen3.8/
+representation-gates-hacking/data/ood_qwen3.8/
+representation-gates-hacking/data/external/
+representation-gates-hacking/data/models/
+representation-gates-hacking/artifacts/*.pt
+representation-gates-hacking/models/checkpoints/*.pt
+!representation-gates-hacking/models/checkpoints/multi_layer_dom_qwen27b.pt
+representation-gates-hacking/artifacts/_report_render.html
+representation-gates-hacking/artifacts/inspect_logs/
+representation-gates-hacking/artifacts/probe_logs*.jsonl
+*.log

@@ -18,17 +18,17 @@ import pytest
 import torch
 import torch.nn as nn
 
-from xmonitor.serving import vllm_plugin
-from xmonitor.serving.guard_proxy import GuardPolicy, create_guard_proxy_server
-from xmonitor.serving.streaming_bank import (
+from xmonitor_vllm import plugin as vllm_plugin
+from xmonitor_guard.proxy import GuardPolicy, create_guard_proxy_server
+from xmonitor.streaming_bank import (
     AnchorRelativeProbeBank,
     ExpDecayStreamingAttentionProbe,
     FusedLinearProbeBank,
     MultiProbeBank,
     ProbeSpec,
 )
-from xmonitor.serving.vllm_cli import _extract_xmonitor_env
-from xmonitor.serving.vllm_runtime import (
+from xmonitor_vllm.cli import _extract_xmonitor_env
+from xmonitor_vllm.runtime import (
     VLLMXMonitorRuntime,
     XMonitorVLLMConfig,
     get_active_vllm_runtime,
@@ -517,7 +517,7 @@ def test_vllm_guard_proxy_progressive_sse_midstream_abort_parity():
 
 
 def test_vllm_cli_env_extraction():
-    from xmonitor.serving.vllm_runtime import compute_isolated_vllm_cache_root
+    from xmonitor_vllm.runtime import compute_isolated_vllm_cache_root
 
     env = _extract_xmonitor_env([
         "Qwen/Qwen3-4B",

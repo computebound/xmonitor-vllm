@@ -71,8 +71,8 @@ def _extract_xmonitor_env(extra_args: list[str]) -> dict[str, str]:
 def cmd_serve(_args: argparse.Namespace, extra_vllm_args: list[str]) -> None:
     """Launch vLLM OpenAI API server with x_monitor active across all subprocesses."""
     env = os.environ.copy()
-    autoload_dir = str(Path(__file__).resolve().parents[2] / "_autoload")
-    pkg_root = str(Path(__file__).resolve().parents[4])
+    autoload_dir = str(Path(__file__).resolve().parent / "_autoload")
+    pkg_root = str(Path(__file__).resolve().parents[1])
     prev_pp = env.get("PYTHONPATH", "")
     parts = [autoload_dir, pkg_root] + ([prev_pp] if prev_pp else [])
     env["PYTHONPATH"] = os.pathsep.join(parts)
