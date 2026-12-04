@@ -27,7 +27,7 @@ xmonitor-vllm serve Qwen/Qwen3.8-27B \
   --port 30000
 ```
 
-## How it works
+## Implementation
 
 - Registers through `vllm.general_plugins` (and `sitecustomize` autoload via `xmonitor-vllm serve`).
 - Captures tapped layer outputs into static GPU buffers via `@torch.library.custom_op("xmonitor::vllm_capture_layer", mutates_args=("dst",))` so Dynamo does not graph-break and Inductor does not eliminate the copy.
