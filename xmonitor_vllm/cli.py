@@ -43,8 +43,8 @@ def cmd_status(_args: argparse.Namespace) -> None:
 def _extract_xmonitor_env(extra_args: list[str]) -> dict[str, str]:
     """Pre-parse x_monitor CLI flags into env vars so every spawned vLLM subprocess sees them immediately."""
     env_updates: dict[str, str] = {"XMONITOR_ENABLE": "1"}
+    ckpts: list[str] = []
     flag_map = {
-        "--xmonitor-checkpoint": "XMONITOR_CHECKPOINT",
         "--xmonitor-method": "XMONITOR_METHOD",
         "--xmonitor-layers": "XMONITOR_LAYERS",
         "--xmonitor-stream-interval": "XMONITOR_STREAM_INTERVAL",
@@ -53,6 +53,18 @@ def _extract_xmonitor_env(extra_args: list[str]) -> dict[str, str]:
     i = 0
     while i < len(extra_args):
         tok = extra_args[i]
+        if tok in ("--xmonitor-checkpoint", "--xmonitor") and i + 1 < len(extra_args):
+            ckpts.append(extra_args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--xmonitor-checkpoint="):
+            ckpts.append(tok[len("--xmonitor-checkpoint=") :])
+            i += 1
+            continue
+        if tok.startswith("--xmonitor="):
+            ckpts.append(tok[len("--xmonitor=") :])
+            i += 1
+            continue
         if tok in flag_map and i + 1 < len(extra_args):
             env_updates[flag_map[tok]] = extra_args[i + 1]
             i += 2
@@ -65,6 +77,8 @@ def _extract_xmonitor_env(extra_args: list[str]) -> dict[str, str]:
                 matched = True
                 break
         i += 1 if not matched else 1
+    if ckpts:
+        env_updates["XMONITOR_CHECKPOINT"] = ",".join(ckpts)
     return env_updates
 
 

@@ -19,10 +19,12 @@ pip install --no-deps \
 ```bash
 xmonitor-vllm status
 
+# Run multiple independent monitors (different architectures & layers — engine taps the union once):
 xmonitor-vllm serve Qwen/Qwen3.8-27B \
   --language-model-only \
-  --xmonitor-checkpoint ./pack.pt \
-  --xmonitor-layers 15,31,39,47,63 \
+  --xmonitor safety=./bank.pt \
+  --xmonitor persona=./persona_dist.pt \
+  --xmonitor gru=./my_gru.py:MyGRUMonitor@./gru_weights.pt \
   --xmonitor-stream-interval 16 \
   --port 30000
 ```

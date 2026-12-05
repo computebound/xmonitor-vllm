@@ -59,7 +59,11 @@ def register_plugin() -> None:
 def _propagate_args_to_env(args: Any) -> None:
     """Propagate parsed CLI x_monitor flags to os.environ so spawned EngineCore/Worker inherit them."""
     enabled = bool(getattr(args, "enable_xmonitor", False))
-    ckpt = getattr(args, "xmonitor_checkpoint", None)
+    raw_ckpt = getattr(args, "xmonitor_checkpoint", None)
+    if isinstance(raw_ckpt, (list, tuple)):
+        ckpt = ",".join(str(x) for x in raw_ckpt if x) or None
+    else:
+        ckpt = raw_ckpt
     if not enabled and not ckpt:
         return
     cfg = XMonitorVLLMConfig(
@@ -87,9 +91,11 @@ def _add_xmonitor_cli_flags(parser: Any) -> None:
     if "--xmonitor-checkpoint" not in existing:
         parser.add_argument(
             "--xmonitor-checkpoint",
-            type=str,
+            "--xmonitor",
+            dest="xmonitor_checkpoint",
+            action="append",
             default=None,
-            help="Path to xmonitor checkpoint bundle (.pt).",
+            help="Monitor checkpoint (.pt) or module:Class[@weights.pt]. Repeat flag or comma-separate for multiple independent monitors.",
         )
     if "--xmonitor-method" not in existing:
         parser.add_argument(

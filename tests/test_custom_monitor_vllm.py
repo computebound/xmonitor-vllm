@@ -122,3 +122,42 @@ def test_vllm_runtime_loads_and_runs_custom_pytorch_monitor(tmp_path: pathlib.Pa
         assert fin["event_type"] == "final" and isinstance(fin["custom_score"], float)
     finally:
         rt.uninstall()
+
+
+def test_vllm_runtime_loads_multiple_independent_monitors_different_layers(tmp_path: pathlib.Path):
+    from xmonitor_vllm.cli import _extract_xmonitor_env
+
+    torch.manual_seed(1)
+    d = 12
+    m1 = _UserCustomGRU([0, 2], d)
+    m2 = _UserCustomGRU([1, 3], d)
+    p1 = tmp_path / "m_0_2.pt"
+    p2 = tmp_path / "m_1_3.pt"
+    cls_spec = f"{pathlib.Path(__file__).resolve()}:_UserCustomGRU"
+    save_custom_monitor(p1, monitor_class=cls_spec, tapped_layers=[0, 2], d_model=d, state_dict={"gru": m1.gru.state_dict(), "head": m1.head.state_dict()})
+    save_custom_monitor(p2, monitor_class=cls_spec, tapped_layers=[1, 3], d_model=d, state_dict={"gru": m2.gru.state_dict(), "head": m2.head.state_dict()})
+
+    env = _extract_xmonitor_env(["--xmonitor", f"early={p1}", "--xmonitor", f"late={p2}"])
+    assert env["XMONITOR_CHECKPOINT"] == f"early={p1},late={p2}"
+
+    model = _FakeModel(n_layers=4, d=d)
+    cfg = XMonitorVLLMConfig(enabled=True, checkpoint=env["XMONITOR_CHECKPOINT"], stream_interval=0)
+    rt = VLLMXMonitorRuntime.from_config(model, cfg, device="cpu", max_num_batched_tokens=64, d_model=d)
+    assert rt is not None
+    assert rt.tapped_layers == [0, 1, 2, 3]
+    try:
+        xd = torch.randn(1, d)
+        for l in model.layers:
+            xd, r = l(xd)
+            xd = xd + r
+        rt.on_step_after_forward(
+            req_ids=["r2"],
+            num_scheduled_tokens_by_req={"r2": 1},
+            num_prompt_tokens_by_idx=[0],
+            num_computed_before_by_idx=[1],
+        )
+        fin = rt.finalize_request("r2")
+        assert set(fin["monitors"].keys()) == {"early", "late"}
+        assert fin["capture_stats"]["tapped_layers"] == [0, 1, 2, 3]
+    finally:
+        rt.uninstall()
