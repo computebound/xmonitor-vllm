@@ -29,6 +29,12 @@ import os
 import time
 from typing import Any, AsyncIterator, Dict, Optional
 
+from xmonitor.monitor import (
+    describe_monitor,
+    describe_monitor_from_spec,
+    filter_xmonitor_payload,
+)
+
 from .runtime import (
     VLLMXMonitorRuntime,
     XMonitorVLLMConfig,
@@ -180,12 +186,18 @@ def _patch_engine_args(arg_utils_mod: Any) -> None:
         AsyncEngineArgs._xmonitor_vllm_args_patched = True
 
 
-def _patch_protocol_model(cls: Any) -> None:
-    """Add optional `x_monitor` field to a Pydantic v2 response model and omit it when None."""
-    if cls is None or getattr(cls, "_xmonitor_proto_patched", False):
+def _patch_protocol_model(
+    cls: Any,
+    *,
+    field_name: str = "x_monitor",
+    field_type: Any = Optional[Dict[str, Any]],
+) -> None:
+    """Add an optional field to a Pydantic v2 model and omit it from output when None."""
+    flag = f"_xmonitor_proto_patched_{field_name}"
+    if cls is None or getattr(cls, flag, False):
         return
-    if "x_monitor" in getattr(cls, "model_fields", {}):
-        cls._xmonitor_proto_patched = True
+    if field_name in getattr(cls, "model_fields", {}):
+        setattr(cls, flag, True)
         return
 
     from pydantic.fields import FieldInfo
@@ -194,34 +206,85 @@ def _patch_protocol_model(cls: Any) -> None:
     if ann is None:
         ann = {}
         cls.__annotations__ = ann
-    ann["x_monitor"] = Optional[Dict[str, Any]]
-    cls.model_fields["x_monitor"] = FieldInfo.from_annotated_attribute(
-        Optional[Dict[str, Any]], None
-    )
+    ann[field_name] = field_type
+    cls.model_fields[field_name] = FieldInfo.from_annotated_attribute(field_type, None)
 
-    # Preserve strict OpenAI wire compatibility by omitting `x_monitor` when None.
+    # Preserve strict OpenAI wire compatibility by omitting the field when None.
     orig_dump = cls.model_dump
     orig_dump_json = cls.model_dump_json
 
     def _wrapped_model_dump(self, *args, **kwargs):
         data = orig_dump(self, *args, **kwargs)
-        if getattr(self, "x_monitor", None) is None and isinstance(data, dict):
-            data.pop("x_monitor", None)
+        if getattr(self, field_name, None) is None and isinstance(data, dict):
+            data.pop(field_name, None)
         return data
 
     def _wrapped_model_dump_json(self, *args, **kwargs):
-        if getattr(self, "x_monitor", None) is None:
+        if getattr(self, field_name, None) is None:
             exc = kwargs.get("exclude")
             if exc is None:
-                kwargs = {**kwargs, "exclude": {"x_monitor"}}
+                kwargs = {**kwargs, "exclude": {field_name}}
             elif isinstance(exc, set):
-                kwargs = {**kwargs, "exclude": exc | {"x_monitor"}}
+                kwargs = {**kwargs, "exclude": exc | {field_name}}
         return orig_dump_json(self, *args, **kwargs)
 
     cls.model_dump = _wrapped_model_dump
     cls.model_dump_json = _wrapped_model_dump_json
     cls.model_rebuild(force=True)
-    cls._xmonitor_proto_patched = True
+    setattr(cls, flag, True)
+
+
+def _get_request_xmonitor_opt(request: Any) -> Any:
+    if request is None:
+        return None
+    val = getattr(request, "x_monitor", None)
+    if val is not None:
+        return val
+    extra = getattr(request, "model_extra", None)
+    if isinstance(extra, dict) and "x_monitor" in extra:
+        return extra["x_monitor"]
+    return None
+
+
+def _get_current_monitors_description() -> Optional[Dict[str, Any]]:
+    rt = get_active_vllm_runtime()
+    if rt is not None:
+        return describe_monitor(rt.multi_probe_bank, tapped_layers=rt.tapped_layers)
+    cfg = XMonitorVLLMConfig.from_env()
+    if not cfg.enabled:
+        return None
+    return describe_monitor_from_spec(cfg.checkpoint, layers=cfg.layers, method=cfg.method)
+
+
+def _patch_openai_models(models_mod: Any, proto_mod: Any) -> None:
+    if proto_mod is not None:
+        _patch_protocol_model(
+            getattr(proto_mod, "ModelCard", None),
+            field_name="x_monitors",
+            field_type=Optional[Dict[str, Any]],
+        )
+
+    ServingModels = getattr(models_mod, "OpenAIServingModels", None) if models_mod is not None else None
+    if ServingModels is None or getattr(ServingModels, "_xmonitor_vllm_wrapped", False):
+        return
+
+    if hasattr(ServingModels, "show_available_models"):
+        _orig_show = ServingModels.show_available_models
+
+        async def _wrapped_show_available_models(self, *args, **kwargs):
+            resp = await _orig_show(self, *args, **kwargs)
+            desc = _get_current_monitors_description()
+            if desc is not None and resp is not None:
+                for card in getattr(resp, "data", None) or ():
+                    try:
+                        setattr(card, "x_monitors", desc)
+                    except Exception:
+                        pass
+            return resp
+
+        ServingModels.show_available_models = _wrapped_show_available_models
+
+    ServingModels._xmonitor_vllm_wrapped = True
 
 
 def _pop_xmonitor_from_request_output(req_output: Any) -> Optional[Dict[str, Any]]:
@@ -605,6 +668,11 @@ def _patch_openai_chat(chat_mod: Any, proto_mod: Any) -> None:
     if proto_mod is not None:
         for cls_name in ("ChatCompletionResponse", "ChatCompletionStreamResponse"):
             _patch_protocol_model(getattr(proto_mod, cls_name, None))
+        _patch_protocol_model(
+            getattr(proto_mod, "ChatCompletionRequest", None),
+            field_name="x_monitor",
+            field_type=Any,
+        )
 
     ServingChat = getattr(chat_mod, "OpenAIServingChat", None) if chat_mod is not None else None
     if ServingChat is None or getattr(ServingChat, "_xmonitor_vllm_wrapped", False):
@@ -623,6 +691,7 @@ def _patch_openai_chat(chat_mod: Any, proto_mod: Any) -> None:
             *args,
             **kwargs,
         ):
+            xm_opt = _get_request_xmonitor_opt(request)
             cap: Dict[str, Any] = {"final": None, "last": None}
 
             async def _intercepting_gen():
@@ -637,7 +706,7 @@ def _patch_openai_chat(chat_mod: Any, proto_mod: Any) -> None:
             resp = await _orig_full(
                 self, request, _intercepting_gen(), request_id, model_name, *args, **kwargs
             )
-            xm_out = cap["final"] or cap["last"]
+            xm_out = filter_xmonitor_payload(cap["final"] or cap["last"], xm_opt)
             if xm_out is not None:
                 # Ensure clean kv_transfer_params without internal carrier key
                 kv = getattr(resp, "kv_transfer_params", None)
@@ -670,6 +739,7 @@ def _patch_openai_chat(chat_mod: Any, proto_mod: Any) -> None:
             *args,
             **kwargs,
         ):
+            xm_opt = _get_request_xmonitor_opt(request)
             cap: Dict[str, Any] = {"final": None, "last": None, "pending": []}
 
             async def _intercepting_gen():
@@ -689,17 +759,18 @@ def _patch_openai_chat(chat_mod: Any, proto_mod: Any) -> None:
             ):
                 if chunk_cls is not None and cap["pending"]:
                     while cap["pending"]:
-                        upd = cap["pending"].pop(0)
-                        yield _make_xmonitor_sse_chunk(
-                            chunk_cls,
-                            request_id=request_id,
-                            model_name=model_name,
-                            payload=upd,
-                            object_type="chat.completion.chunk",
-                        )
+                        upd = filter_xmonitor_payload(cap["pending"].pop(0), xm_opt)
+                        if upd is not None:
+                            yield _make_xmonitor_sse_chunk(
+                                chunk_cls,
+                                request_id=request_id,
+                                model_name=model_name,
+                                payload=upd,
+                                object_type="chat.completion.chunk",
+                            )
 
                 if isinstance(chunk, str) and chunk.strip() == "data: [DONE]":
-                    xm_final = cap["final"] or cap["last"]
+                    xm_final = filter_xmonitor_payload(cap["final"] or cap["last"], xm_opt)
                     if not emitted_final and xm_final is not None and chunk_cls is not None:
                         if xm_final.get("event_type") == "stream_update":
                             xm_final = {**xm_final, "event_type": "final"}
@@ -715,7 +786,7 @@ def _patch_openai_chat(chat_mod: Any, proto_mod: Any) -> None:
                 else:
                     yield chunk
 
-            xm_final = cap["final"] or cap["last"]
+            xm_final = filter_xmonitor_payload(cap["final"] or cap["last"], xm_opt)
             if not emitted_final and xm_final is not None and chunk_cls is not None:
                 if xm_final.get("event_type") == "stream_update":
                     xm_final = {**xm_final, "event_type": "final"}
@@ -736,6 +807,11 @@ def _patch_openai_completion(comp_mod: Any, proto_mod: Any) -> None:
     if proto_mod is not None:
         for cls_name in ("CompletionResponse", "CompletionStreamResponse"):
             _patch_protocol_model(getattr(proto_mod, cls_name, None))
+        _patch_protocol_model(
+            getattr(proto_mod, "CompletionRequest", None),
+            field_name="x_monitor",
+            field_type=Any,
+        )
 
     ServingComp = getattr(comp_mod, "OpenAIServingCompletion", None) if comp_mod is not None else None
     if ServingComp is None or getattr(ServingComp, "_xmonitor_vllm_wrapped", False):
@@ -750,10 +826,13 @@ def _patch_openai_completion(comp_mod: Any, proto_mod: Any) -> None:
                 xm = _pop_xmonitor_from_request_output(res)
                 if xm is not None and xm_found is None:
                     xm_found = xm
+            req = args[0] if args else kwargs.get("request")
+            xm_opt = _get_request_xmonitor_opt(req)
             resp = _orig_to_resp(self, final_res_batch, *args, **kwargs)
-            if xm_found is not None:
+            xm_out = filter_xmonitor_payload(xm_found, xm_opt)
+            if xm_out is not None:
                 try:
-                    setattr(resp, "x_monitor", xm_found)
+                    setattr(resp, "x_monitor", xm_out)
                 except Exception:
                     pass
             return resp
@@ -765,6 +844,7 @@ def _patch_openai_completion(comp_mod: Any, proto_mod: Any) -> None:
         chunk_cls = getattr(proto_mod, "CompletionStreamResponse", None) if proto_mod is not None else None
 
         async def _wrapped_cstream(self, request, result_generator, request_id, created_time, model_name, *args, **kwargs):
+            xm_opt = _get_request_xmonitor_opt(request)
             cap: Dict[str, Any] = {"final": None, "last": None, "pending": []}
 
             async def _intercepting_gen():
@@ -786,16 +866,17 @@ def _patch_openai_completion(comp_mod: Any, proto_mod: Any) -> None:
             ):
                 if chunk_cls is not None and cap["pending"]:
                     while cap["pending"]:
-                        upd = cap["pending"].pop(0)
-                        yield _make_xmonitor_sse_chunk(
-                            chunk_cls,
-                            request_id=request_id,
-                            model_name=model_name,
-                            payload=upd,
-                            object_type="text_completion",
-                        )
+                        upd = filter_xmonitor_payload(cap["pending"].pop(0), xm_opt)
+                        if upd is not None:
+                            yield _make_xmonitor_sse_chunk(
+                                chunk_cls,
+                                request_id=request_id,
+                                model_name=model_name,
+                                payload=upd,
+                                object_type="text_completion",
+                            )
                 if isinstance(chunk, str) and chunk.strip() == "data: [DONE]":
-                    xm_final = cap["final"] or cap["last"]
+                    xm_final = filter_xmonitor_payload(cap["final"] or cap["last"], xm_opt)
                     if not emitted_final and xm_final is not None and chunk_cls is not None:
                         if xm_final.get("event_type") == "stream_update":
                             xm_final = {**xm_final, "event_type": "final"}
@@ -869,6 +950,12 @@ def apply_runtime_plugin() -> bool:
     )
     comp_proto = _import_optional("vllm.entrypoints.openai.completion.protocol") or chat_proto
     _patch_openai_completion(comp_mod, comp_proto)
+
+    models_mod = _import_optional("vllm.entrypoints.openai.models.serving") or _import_optional(
+        "vllm.entrypoints.openai.serving_models"
+    )
+    models_proto = _import_optional("vllm.entrypoints.openai.models.protocol") or chat_proto
+    _patch_openai_models(models_mod, models_proto)
 
     _APPLIED = True
     logger.info("[xmonitor.vllm] Applied zero-edit in-memory vLLM V1 plugin cleanly.")

@@ -161,3 +161,43 @@ def test_vllm_runtime_loads_multiple_independent_monitors_different_layers(tmp_p
         assert fin["capture_stats"]["tapped_layers"] == [0, 1, 2, 3]
     finally:
         rt.uninstall()
+
+
+def test_vllm_models_card_and_per_request_filter(tmp_path: pathlib.Path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from xmonitor_vllm.plugin import _patch_openai_models
+    from xmonitor import filter_xmonitor_payload
+
+    pydantic = pytest.importorskip("pydantic")
+
+    d = 12
+    m1 = _UserCustomGRU([0, 2], d)
+    p1 = tmp_path / "m_0_2.pt"
+    cls_spec = f"{pathlib.Path(__file__).resolve()}:_UserCustomGRU"
+    save_custom_monitor(p1, monitor_class=cls_spec, tapped_layers=[0, 2], d_model=d, state_dict={"gru": m1.gru.state_dict(), "head": m1.head.state_dict()})
+    monkeypatch.setenv("XMONITOR_ENABLE", "1")
+    monkeypatch.setenv("XMONITOR_CHECKPOINT", f"early={p1}")
+
+    class ModelCard(pydantic.BaseModel):
+        id: str
+
+    class ModelList(pydantic.BaseModel):
+        data: list[ModelCard]
+
+    class OpenAIServingModels:
+        async def show_available_models(self):
+            return ModelList(data=[ModelCard(id="demo-model")])
+
+    _patch_openai_models(SimpleNamespace(OpenAIServingModels=OpenAIServingModels), SimpleNamespace(ModelCard=ModelCard))
+    res = asyncio.run(OpenAIServingModels().show_available_models())
+    dumped = res.data[0].model_dump()
+    assert dumped["id"] == "demo-model"
+    assert dumped["x_monitors"]["monitors"][0]["name"] == "early"
+    assert dumped["x_monitors"]["tapped_layers"] == [0, 2]
+
+    # Verify per-request filter honors disable & monitor selection
+    sample = {"monitors": {"early": {"status": "ok"}, "late": {"status": "ok"}}, "probes": {}, "alerts": [], "warnings": []}
+    assert filter_xmonitor_payload(sample, False) is None
+    assert list(filter_xmonitor_payload(sample, ["early"])["monitors"].keys()) == ["early"]
+
