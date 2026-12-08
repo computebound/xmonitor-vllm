@@ -20,6 +20,7 @@ Provides full feature, numerical, CUDA-graph, and prefix-cache parity with
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
 import math
 import os
@@ -32,7 +33,7 @@ from typing import Any, Sequence
 import torch
 import torch.nn as nn
 
-from xmonitor.monitor import load_monitor
+from xmonitor.monitor import describe_monitor, extract_steering_vectors, load_monitor
 from xmonitor.streaming_bank import MultiProbeBank, convert_legacy_checkpoint_to_bank
 
 logger = logging.getLogger(__name__)
@@ -89,10 +90,109 @@ def _ensure_capture_custom_op() -> None:
                 @_vllm_capture_layer.register_fake
                 def _vllm_capture_layer_fake(src: torch.Tensor, dst: torch.Tensor) -> None:
                     return None
+            if not hasattr(torch.ops, "xmonitor") or not hasattr(torch.ops.xmonitor, "vllm_steer_layer"):
+                @torch.library.custom_op("xmonitor::vllm_steer_layer", mutates_args=())
+                def _vllm_steer_layer(src: torch.Tensor, steer_buf: torch.Tensor) -> torch.Tensor:
+                    n = src.shape[0]
+                    cap = steer_buf.shape[0]
+                    if n <= 0 or cap <= 0:
+                        return src
+                    if n <= cap:
+                        delta = steer_buf[:n].to(dtype=src.dtype) if steer_buf.dtype != src.dtype else steer_buf[:n]
+                        return src + delta
+                    out = src.clone()
+                    delta = steer_buf[:cap].to(dtype=src.dtype) if steer_buf.dtype != src.dtype else steer_buf[:cap]
+                    out[:cap] = out[:cap] + delta
+                    return out
+
+                @_vllm_steer_layer.register_fake
+                def _vllm_steer_layer_fake(src: torch.Tensor, steer_buf: torch.Tensor) -> torch.Tensor:
+                    return torch.empty_like(src)
         _CAPTURE_OP_REGISTERED = True
     except Exception as exc:
         logger.warning("[xmonitor.vllm] Could not register torch.library.custom_op (%s); using direct copy fallback.", exc)
         _CAPTURE_OP_REGISTERED = True
+
+
+def _apply_steer_to_tensor(h: torch.Tensor, steer_buf: torch.Tensor) -> torch.Tensor:
+    """Add static per-token steering deltas `[max_N, d]` onto `[N, d]` or `[B, T, d]` tensor (CUDA-graph safe)."""
+    orig_shape = h.shape
+    h_2d = h.reshape(-1, orig_shape[-1]) if h.ndim == 3 else h
+    if hasattr(torch.ops, "xmonitor") and hasattr(torch.ops.xmonitor, "vllm_steer_layer"):
+        out_2d = torch.ops.xmonitor.vllm_steer_layer(h_2d, steer_buf)
+    else:
+        n = int(h_2d.shape[0])
+        cap = int(steer_buf.shape[0])
+        k = min(n, cap)
+        if k <= 0:
+            out_2d = h_2d
+        elif n <= cap:
+            delta = steer_buf[:n].to(dtype=h_2d.dtype) if steer_buf.dtype != h_2d.dtype else steer_buf[:n]
+            out_2d = h_2d + delta
+        else:
+            out_2d = h_2d.clone()
+            delta = steer_buf[:cap].to(dtype=h_2d.dtype) if steer_buf.dtype != h_2d.dtype else steer_buf[:cap]
+            out_2d[:cap] = out_2d[:cap] + delta
+    return out_2d.reshape(orig_shape) if h.ndim == 3 else out_2d
+
+
+def _apply_steer_to_layer_output(output: Any, steer_buf: torch.Tensor) -> Any:
+    """Apply static steering buffer to the residual stream returned by a vLLM decoder layer."""
+    if isinstance(output, tuple):
+        if len(output) >= 1 and isinstance(output[0], torch.Tensor):
+            return (_apply_steer_to_tensor(output[0], steer_buf), *output[1:])
+        return output
+    if isinstance(output, torch.Tensor):
+        return _apply_steer_to_tensor(output, steer_buf)
+    return output
+
+
+@torch.inference_mode()
+def _compute_batch_logit_feats(logits: torch.Tensor, token_ids: torch.Tensor) -> torch.Tensor:
+    """Compute `[B, 4]` decode-time logit uncertainty stats `[tok_logprob, entropy, top1-top2 margin, tok_prob]` on GPU."""
+    x = logits.float()
+    if x.ndim == 1:
+        x = x.unsqueeze(0)
+    v = int(x.shape[-1])
+    lse = torch.logsumexp(x, dim=-1, keepdim=True)
+    log_probs = x - lse
+    probs = torch.exp(log_probs)
+    idx = token_ids.to(device=x.device, dtype=torch.long).reshape(-1)
+    if idx.shape[0] > x.shape[0]:
+        idx = idx[: x.shape[0]]
+    elif idx.shape[0] < x.shape[0]:
+        x = x[: idx.shape[0]]
+        log_probs = log_probs[: idx.shape[0]]
+        probs = probs[: idx.shape[0]]
+    idx = idx.clamp(0, max(0, v - 1))
+    tok_lp = log_probs.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
+    tok_p = torch.exp(tok_lp.clamp(min=-40.0))
+    ent = -(probs * log_probs).sum(dim=-1)
+    if v >= 2:
+        top2 = torch.topk(x, k=2, dim=-1).values
+        margin = (top2[:, 0] - top2[:, 1]).abs()
+    else:
+        margin = torch.zeros_like(tok_lp)
+    return torch.stack((tok_lp, ent, margin, tok_p), dim=-1)
+
+
+def _monitor_accepts_logit_feats(mon: Any) -> bool:
+    """Detect whether a monitor (or any child of a CompositeMonitor) consumes decode-time `logit_feats`."""
+    if mon is None:
+        return False
+    child_flags = getattr(mon, "_child_accepts_logits", None)
+    if isinstance(child_flags, (list, tuple)):
+        return any(bool(x) for x in child_flags)
+    if getattr(mon, "accepts_logit_feats", False):
+        return True
+    fn = getattr(mon, "on_decode_step", None)
+    if callable(fn):
+        try:
+            sig = inspect.signature(fn)
+            return "logit_feats" in sig.parameters
+        except Exception:
+            return False
+    return False
 
 
 def _capture_into_static_buf(h_post: torch.Tensor, dst: torch.Tensor) -> None:
@@ -269,6 +369,37 @@ class VLLMXMonitorRuntime:
             for _ in self.tapped_layers
         ]
 
+        # Steering vectors extracted from loaded monitors (converted once to GPU capture_dtype)
+        raw_steer_bank = extract_steering_vectors(self.multi_probe_bank) if self.multi_probe_bank is not None else {}
+        self._steering_bank_gpu: dict[str, dict[int, torch.Tensor]] = {}
+        steered_layer_set: set[int] = set()
+        for mname, per_l in raw_steer_bank.items():
+            gpu_per_l: dict[int, torch.Tensor] = {}
+            for l_id, vec_np in per_l.items():
+                li = int(l_id)
+                if 0 <= li < n_total_layers and vec_np.shape == (self.d_model,):
+                    gpu_per_l[li] = torch.as_tensor(vec_np, dtype=self.capture_dtype, device=self.device).contiguous()
+                    steered_layer_set.add(li)
+            if gpu_per_l:
+                self._steering_bank_gpu[mname] = gpu_per_l
+        self.steered_layers: list[int] = sorted(steered_layer_set)
+        self._steer_bufs: dict[int, torch.Tensor] = {
+            li: torch.zeros(
+                (self.max_num_batched_tokens, self.d_model),
+                dtype=self.capture_dtype,
+                device=self.device,
+            )
+            for li in self.steered_layers
+        }
+        self._last_step_steered: bool = False
+        self._last_steered_n: int = 0
+        self._steer_combo_cache: dict[tuple[tuple[str, float], ...], dict[int, torch.Tensor]] = {}
+
+        # Decode-time logit uncertainty feature support (only computed if a loaded monitor consumes it!)
+        self.needs_logit_feats: bool = _monitor_accepts_logit_feats(self.multi_probe_bank)
+        self._pending_logit_feats: dict[str, torch.Tensor] = {}
+        self._disabled_reqs: set[str] = set()
+
         # Track patched layer forwards for clean teardown in tests
         self._orig_layer_forwards: dict[int, Any] = {}
         self._install_layer_wrappers()
@@ -289,10 +420,22 @@ class VLLMXMonitorRuntime:
             f"d_model={self.d_model} max_tokens={self.max_num_batched_tokens} "
             f"dtype={self.capture_dtype} "
             f"probes={self.multi_probe_bank.total_probes if self.multi_probe_bank is not None else 0} "
+            f"logit_feats={self.needs_logit_feats} "
+            f"steerable={sorted(self._steering_bank_gpu.keys())} "
             f"stream_interval={self.stream_interval}"
         )
         logger.info(msg)
         print(msg, flush=True)
+
+    @property
+    def has_steering_vectors(self) -> bool:
+        return bool(self._steering_bank_gpu)
+
+    def describe_monitors(self) -> dict[str, Any]:
+        """Return JSON-serializable model-scoped monitor & steering metadata for `GET /v1/models`."""
+        desc = describe_monitor(self.multi_probe_bank, tapped_layers=self.tapped_layers)
+        desc["steerable_monitors"] = sorted(self._steering_bank_gpu.keys())
+        return desc
 
     @classmethod
     def from_config(
@@ -359,24 +502,30 @@ class VLLMXMonitorRuntime:
         return rt
 
     def _install_layer_wrappers(self) -> None:
-        """Wrap ONLY the tapped decoder layers' `.forward` so activations copy via custom_op."""
-        for tap_pos, layer_idx in enumerate(self.tapped_layers):
+        """Wrap ONLY tapped/steered decoder layers' `.forward` via CUDA-graph-safe custom ops."""
+        tap_idx_by_layer = {layer_idx: pos for pos, layer_idx in enumerate(self.tapped_layers)}
+        all_wrapped_layers = sorted(set(self.tapped_layers) | set(self.steered_layers))
+        for layer_idx in all_wrapped_layers:
             layer = self.layers[layer_idx]
             orig_fwd = layer.forward
             self._orig_layer_forwards[layer_idx] = orig_fwd
-            buf = self._capture_bufs[tap_pos]
+            dst_buf = self._capture_bufs[tap_idx_by_layer[layer_idx]] if layer_idx in tap_idx_by_layer else None
+            steer_buf = self._steer_bufs.get(layer_idx)
 
-            def _make_wrapped(fn, dst_buf):
+            def _make_wrapped(fn, cap_buf, s_buf):
                 def _wrapped_forward(*args, **kwargs):
                     out = fn(*args, **kwargs)
-                    h_post = _extract_post_layer_hidden(out)
-                    if h_post is not None:
-                        _capture_into_static_buf(h_post, dst_buf)
+                    if s_buf is not None:
+                        out = _apply_steer_to_layer_output(out, s_buf)
+                    if cap_buf is not None:
+                        h_post = _extract_post_layer_hidden(out)
+                        if h_post is not None:
+                            _capture_into_static_buf(h_post, cap_buf)
                     return out
 
                 return _wrapped_forward
 
-            layer.forward = _make_wrapped(orig_fwd, buf)
+            layer.forward = _make_wrapped(orig_fwd, dst_buf, steer_buf)
 
     def uninstall(self) -> None:
         """Restore original decoder layer forwards (useful in tests)."""
@@ -395,7 +544,7 @@ class VLLMXMonitorRuntime:
         return sid
 
     def _ensure_capture_capacity(self, needed_tokens: int) -> None:
-        """Grow static buffers if an unusually large eager prefill batch exceeds initial capacity."""
+        """Grow static capture & steering buffers if a batch exceeds initial capacity."""
         if needed_tokens <= self.max_num_batched_tokens:
             return
         new_cap = max(needed_tokens, self.max_num_batched_tokens * 2)
@@ -405,6 +554,14 @@ class VLLMXMonitorRuntime:
                 dtype=self.capture_dtype,
                 device=self.device,
             )
+        for li in list(self._steer_bufs.keys()):
+            self._steer_bufs[li] = torch.zeros(
+                (new_cap, self.d_model),
+                dtype=self.capture_dtype,
+                device=self.device,
+            )
+        self._last_step_steered = False
+        self._last_steered_n = 0
         self.max_num_batched_tokens = new_cap
         # Re-bind wrappers to the resized buffers
         for layer_idx, orig_fwd in list(self._orig_layer_forwards.items()):
@@ -412,12 +569,124 @@ class VLLMXMonitorRuntime:
         self._orig_layer_forwards.clear()
         self._install_layer_wrappers()
 
+    def _resolve_steer_combo(self, steer_spec: dict[str, float]) -> dict[int, torch.Tensor]:
+        """Compose (and cache) GPU BF16 per-layer steering delta vectors for one `x_steer` dict."""
+        key = tuple(sorted((str(k), round(float(v), 6)) for k, v in steer_spec.items() if abs(float(v)) > 1e-8))
+        if not key:
+            return {}
+        cached = self._steer_combo_cache.get(key)
+        if cached is not None:
+            return cached
+        per_layer_f32: dict[int, torch.Tensor] = {}
+        for mname, alpha in key:
+            per_l = self._steering_bank_gpu.get(mname)
+            if not per_l:
+                continue
+            for li, vec in per_l.items():
+                scaled = vec.float() * float(alpha)
+                if li in per_layer_f32:
+                    per_layer_f32[li] = per_layer_f32[li] + scaled
+                else:
+                    per_layer_f32[li] = scaled
+        out = {li: v.to(dtype=self.capture_dtype).contiguous() for li, v in per_layer_f32.items()}
+        if len(self._steer_combo_cache) >= 64:
+            self._steer_combo_cache.clear()
+        self._steer_combo_cache[key] = out
+        return out
+
+    @torch.inference_mode()
+    def prepare_step_steering(
+        self,
+        *,
+        req_ids: Sequence[str],
+        num_scheduled_tokens: Sequence[int],
+        steer_specs_by_req: dict[str, dict[str, float] | None],
+    ) -> None:
+        """Populate static per-layer steering buffers BEFORE `_model_forward()` (zero-cost when idle)."""
+        if not self._steer_bufs:
+            return
+        active_slices: list[tuple[int, int, dict[int, torch.Tensor]]] = []
+        offset = 0
+        for rid, raw_k in zip(req_ids, num_scheduled_tokens):
+            k = int(raw_k)
+            if k <= 0:
+                continue
+            spec = steer_specs_by_req.get(rid)
+            if spec:
+                deltas = self._resolve_steer_combo(spec)
+                if deltas:
+                    active_slices.append((offset, offset + k, deltas))
+            offset += k
+
+        if not active_slices:
+            if self._last_step_steered:
+                clear_n = min(self._last_steered_n, self.max_num_batched_tokens)
+                if clear_n > 0:
+                    for buf in self._steer_bufs.values():
+                        buf[:clear_n].zero_()
+                self._last_step_steered = False
+                self._last_steered_n = 0
+            return
+
+        total_tokens = offset
+        if total_tokens > self.max_num_batched_tokens:
+            self._ensure_capture_capacity(total_tokens)
+        clear_n = min(max(total_tokens, self._last_steered_n), self.max_num_batched_tokens)
+        for buf in self._steer_bufs.values():
+            buf[:clear_n].zero_()
+        for start, end, deltas in active_slices:
+            end_c = min(end, self.max_num_batched_tokens)
+            if end_c <= start:
+                continue
+            k = end_c - start
+            for li, vec in deltas.items():
+                buf = self._steer_bufs.get(li)
+                if buf is not None:
+                    buf[start:end_c].copy_(vec.unsqueeze(0).expand(k, -1))
+        self._last_step_steered = True
+        self._last_steered_n = min(total_tokens, self.max_num_batched_tokens)
+
+    @torch.inference_mode()
+    def record_sampled_logit_feats(
+        self,
+        req_ids: Sequence[str],
+        logits: torch.Tensor | None,
+        sampled_token_ids: Any,
+    ) -> None:
+        """Compute & stash `[4]` GPU logit stats per active request right after `sample_tokens()`."""
+        if not self.needs_logit_feats or logits is None or sampled_token_ids is None or not req_ids:
+            return
+        if len(self._disabled_reqs) >= len(req_ids) and all(rid in self._disabled_reqs for rid in req_ids):
+            return
+        if isinstance(sampled_token_ids, torch.Tensor):
+            tok_t = sampled_token_ids[:, 0] if sampled_token_ids.ndim >= 2 else sampled_token_ids
+        elif isinstance(sampled_token_ids, (list, tuple)):
+            if not sampled_token_ids:
+                return
+            first_ids = [
+                int(row[0]) if isinstance(row, (list, tuple)) and row else (int(row) if isinstance(row, int) else 0)
+                for row in sampled_token_ids
+            ]
+            tok_t = torch.tensor(first_ids, dtype=torch.long, device=logits.device)
+        else:
+            return
+        n = min(len(req_ids), int(logits.shape[0]), int(tok_t.shape[0]))
+        if n <= 0:
+            return
+        lf = _compute_batch_logit_feats(logits[:n], tok_t[:n])  # [n, 4] float32 on GPU (zero CPU sync!)
+        for i in range(n):
+            rid = req_ids[i]
+            if rid not in self._disabled_reqs:
+                self._pending_logit_feats[rid] = lf[i]
+
     def release_request(self, req_id: str) -> None:
         """Immediately release all per-request probe state (on finish or abort)."""
         sid = self._req_to_slot.pop(req_id, None)
         self._req_prompt_ids.pop(req_id, None)
         self._req_last_stream_emit.pop(req_id, None)
         self._req_cudagraph_captured.pop(req_id, None)
+        self._pending_logit_feats.pop(req_id, None)
+        self._disabled_reqs.discard(req_id)
         self._raw_decode_counts.pop(req_id, None)
         self._raw_prompt_counts.pop(req_id, None)
         self._raw_last_norms.pop(req_id, None)
@@ -441,6 +710,7 @@ class VLLMXMonitorRuntime:
         prompt_token_ids_by_req: dict[str, Sequence[int] | None] | None = None,
         finished_req_ids: Sequence[str] | set[str] | None = None,
         cudagraph_captured: bool = False,
+        disabled_req_ids: set[str] | None = None,
     ) -> None:
         """Consume static captured hidden states `[total_unpadded, L, d]` after `_model_forward()`.
 
@@ -461,6 +731,12 @@ class VLLMXMonitorRuntime:
 
         n_reqs = len(req_ids)
         if n_reqs == 0:
+            return
+
+        if disabled_req_ids:
+            self._disabled_reqs.update(disabled_req_ids)
+        # Fast zero-work bypass when every request in the step has `x_monitor: false`
+        if self._disabled_reqs and all(rid in self._disabled_reqs for rid in req_ids):
             return
 
         total_tokens = sum(int(num_scheduled_tokens_by_req.get(rid, 0)) for rid in req_ids)
@@ -485,8 +761,9 @@ class VLLMXMonitorRuntime:
         prefill_slices: list[torch.Tensor] = []
 
         fast_decode_slots: list[int] = []
+        fast_decode_rids: list[str] = []
         fast_decode_indices: list[int] = []
-        multi_decode_ops: list[tuple[int, torch.Tensor]] = []
+        multi_decode_ops: list[tuple[int, str, torch.Tensor]] = []
 
         offset = 0
         for idx in range(n_reqs):
@@ -497,6 +774,9 @@ class VLLMXMonitorRuntime:
             end = min(offset + k, total_tokens)
             actual_k = end - offset
             if actual_k <= 0:
+                offset = end
+                continue
+            if rid in self._disabled_reqs:
                 offset = end
                 continue
 
@@ -527,16 +807,18 @@ class VLLMXMonitorRuntime:
                     d_slice = stacked[offset + p_k : end]
                     if d_k == 1:
                         fast_decode_slots.append(slot_id)
+                        fast_decode_rids.append(rid)
                         fast_decode_indices.append(offset + p_k)
                     else:
-                        multi_decode_ops.append((slot_id, d_slice))
+                        multi_decode_ops.append((slot_id, rid, d_slice))
                     self._raw_decode_counts[rid] = self._raw_decode_counts.get(rid, 0) + d_k
             else:
                 if actual_k == 1:
                     fast_decode_slots.append(slot_id)
+                    fast_decode_rids.append(rid)
                     fast_decode_indices.append(offset)
                 else:
-                    multi_decode_ops.append((slot_id, stacked[offset:end]))
+                    multi_decode_ops.append((slot_id, rid, stacked[offset:end]))
                 self._raw_decode_counts[rid] = self._raw_decode_counts.get(rid, 0) + actual_k
 
             if self.multi_probe_bank is None:
@@ -560,19 +842,32 @@ class VLLMXMonitorRuntime:
                 origin_input_ids_list=prefill_origin_ids,
             )
 
-        # 3. Route all 1-token decode requests in ONE fused GPU GEMM!
+        # 3. Route all 1-token decode requests in ONE fused GPU GEMM (with aligned GPU logit_feats!)
         if fast_decode_slots:
             if len(fast_decode_indices) == total_tokens and fast_decode_indices[0] == 0 and fast_decode_indices[-1] == total_tokens - 1:
                 d_stacked = stacked
             else:
                 idx_t = torch.tensor(fast_decode_indices, dtype=torch.long, device=stacked.device)
                 d_stacked = stacked.index_select(0, idx_t)
-            self.multi_probe_bank.on_decode_step(fast_decode_slots, d_stacked)
+            if self.needs_logit_feats:
+                lfs = [self._pending_logit_feats.pop(rid, None) for rid in fast_decode_rids]
+                if any(x is not None for x in lfs):
+                    zero4 = torch.zeros(4, dtype=torch.float32, device=d_stacked.device)
+                    d_lf = torch.stack([x if x is not None else zero4 for x in lfs], dim=0)
+                    self.multi_probe_bank.on_decode_step(fast_decode_slots, d_stacked, logit_feats=d_lf)
+                else:
+                    self.multi_probe_bank.on_decode_step(fast_decode_slots, d_stacked)
+            else:
+                self.multi_probe_bank.on_decode_step(fast_decode_slots, d_stacked)
 
         # 4. Route any multi-token decode slices (e.g. speculative decode or mixed boundary)
-        for sid, d_slice in multi_decode_ops:
+        for sid, rid, d_slice in multi_decode_ops:
+            lf_first = self._pending_logit_feats.pop(rid, None) if self.needs_logit_feats else None
             for t in range(int(d_slice.shape[0])):
-                self.multi_probe_bank.on_decode_step([sid], d_slice[t : t + 1])
+                if self.needs_logit_feats and t == 0 and lf_first is not None:
+                    self.multi_probe_bank.on_decode_step([sid], d_slice[t : t + 1], logit_feats=lf_first.unsqueeze(0))
+                else:
+                    self.multi_probe_bank.on_decode_step([sid], d_slice[t : t + 1])
 
     def should_emit_stream_update(self, req_id: str) -> bool:
         """Return True when active `req_id` has hit the next `stream_interval` decode boundary."""
@@ -613,6 +908,8 @@ class VLLMXMonitorRuntime:
         sid = self._req_to_slot.pop(req_id, None)
         self._req_prompt_ids.pop(req_id, None)
         self._req_last_stream_emit.pop(req_id, None)
+        self._pending_logit_feats.pop(req_id, None)
+        self._disabled_reqs.discard(req_id)
         cg = bool(self._req_cudagraph_captured.pop(req_id, False))
         if sid is None:
             return None

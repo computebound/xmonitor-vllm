@@ -32,7 +32,10 @@ from typing import Any, AsyncIterator, Dict, Optional
 from xmonitor.monitor import (
     describe_monitor,
     describe_monitor_from_spec,
+    extract_steering_vectors,
     filter_xmonitor_payload,
+    load_monitor,
+    parse_xsteer_request_spec,
 )
 
 from .runtime import (
@@ -246,14 +249,81 @@ def _get_request_xmonitor_opt(request: Any) -> Any:
     return None
 
 
+def _get_request_xsteer_opt(request: Any) -> Dict[str, float]:
+    if request is None:
+        return {}
+    raw = getattr(request, "x_steer", None)
+    if raw is None:
+        extra = getattr(request, "model_extra", None)
+        if isinstance(extra, dict) and "x_steer" in extra:
+            raw = extra["x_steer"]
+    if raw is None:
+        return {}
+    return parse_xsteer_request_spec(raw)
+
+
+def _patch_request_to_sampling_params(req_cls: Any) -> None:
+    """Propagate per-request `x_steer` and `x_monitor: false` into `SamplingParams.extra_args`."""
+    if req_cls is None or getattr(req_cls, "_xmonitor_sp_patched", False):
+        return
+    if not hasattr(req_cls, "to_sampling_params"):
+        return
+    _orig_to_sp = req_cls.to_sampling_params
+
+    def _wrapped_to_sampling_params(self, *args, **kwargs):
+        sp = _orig_to_sp(self, *args, **kwargs)
+        xm_opt = _get_request_xmonitor_opt(self)
+        steer_spec = _get_request_xsteer_opt(self)
+        if xm_opt is False or steer_spec:
+            existing = getattr(sp, "extra_args", None)
+            merged = dict(existing) if isinstance(existing, dict) else {}
+            if xm_opt is False:
+                merged["__x_monitor_disabled__"] = True
+            if steer_spec:
+                merged["__x_steer__"] = steer_spec
+                # Salt prefix cache key when steering is active so unsteered KV cache stays uncontaminated
+                if hasattr(self, "cache_salt"):
+                    salt_sig = ",".join(f"{k}={v:.4f}" for k, v in sorted(steer_spec.items()))
+                    prev_salt = getattr(self, "cache_salt", None) or ""
+                    tag = f"xsteer:{salt_sig}"
+                    if tag not in prev_salt:
+                        try:
+                            self.cache_salt = f"{prev_salt}|{tag}" if prev_salt else tag
+                        except Exception:
+                            pass
+            try:
+                sp.extra_args = merged
+            except Exception:
+                pass
+        return sp
+
+    req_cls.to_sampling_params = _wrapped_to_sampling_params
+    req_cls._xmonitor_sp_patched = True
+
+
+_SPEC_STEER_CACHE: Dict[str, list[str]] = {}
+
+
 def _get_current_monitors_description() -> Optional[Dict[str, Any]]:
     rt = get_active_vllm_runtime()
     if rt is not None:
-        return describe_monitor(rt.multi_probe_bank, tapped_layers=rt.tapped_layers)
+        return rt.describe_monitors()
     cfg = XMonitorVLLMConfig.from_env()
     if not cfg.enabled:
         return None
-    return describe_monitor_from_spec(cfg.checkpoint, layers=cfg.layers, method=cfg.method)
+    desc = dict(describe_monitor_from_spec(cfg.checkpoint, layers=cfg.layers, method=cfg.method))
+    if "steerable_monitors" not in desc and cfg.checkpoint:
+        ck = str(cfg.checkpoint)
+        cached = _SPEC_STEER_CACHE.get(ck)
+        if cached is None:
+            try:
+                mon, _layers, _m = load_monitor(ck, device="cpu", method=cfg.method)
+                cached = sorted(extract_steering_vectors(mon).keys())
+            except Exception:
+                cached = []
+            _SPEC_STEER_CACHE[ck] = cached
+        desc["steerable_monitors"] = list(cached)
+    return desc
 
 
 def _patch_openai_models(models_mod: Any, proto_mod: Any) -> None:
@@ -340,6 +410,7 @@ def _patch_gpu_model_runner(gmr_mod: Any) -> None:
 
     _orig_load_model = GPUModelRunner.load_model
     _orig_execute_model = GPUModelRunner.execute_model
+    _orig_prepare_inputs = getattr(GPUModelRunner, "_prepare_inputs", None)
 
     def _wrapped_load_model(self, *args, **kwargs):
         res = _orig_load_model(self, *args, **kwargs)
@@ -380,6 +451,34 @@ def _patch_gpu_model_runner(gmr_mod: Any) -> None:
                     self.xmonitor_runtime._multiproc_mode = tp_size > 1 or dist_be == "mp"
         return res
 
+    if callable(_orig_prepare_inputs):
+        def _wrapped_prepare_inputs(self, *args, **kwargs):
+            rt: Optional[VLLMXMonitorRuntime] = getattr(self, "xmonitor_runtime", None)
+            if rt is not None and rt.has_steering_vectors:
+                sched_out = getattr(self, "_xmonitor_cur_sched_out", None)
+                ib = getattr(self, "input_batch", None)
+                if sched_out is not None and ib is not None:
+                    num_reqs = int(getattr(ib, "num_reqs", 0) or 0)
+                    req_ids = list(ib.req_ids[:num_reqs])
+                    num_sched_map = getattr(sched_out, "num_scheduled_tokens", None) or {}
+                    tokens = [int(num_sched_map.get(rid, 0)) for rid in req_ids]
+                    reqs_map = getattr(self, "requests", None) or {}
+                    steer_specs: Dict[str, Any] = {}
+                    for rid in req_ids:
+                        st = reqs_map.get(rid)
+                        sp = getattr(st, "sampling_params", None) if st is not None else None
+                        ea = getattr(sp, "extra_args", None) if sp is not None else None
+                        if isinstance(ea, dict) and "__x_steer__" in ea:
+                            steer_specs[rid] = ea["__x_steer__"]
+                    rt.prepare_step_steering(
+                        req_ids=req_ids,
+                        num_scheduled_tokens=tokens,
+                        steer_specs_by_req=steer_specs,
+                    )
+            return _orig_prepare_inputs(self, *args, **kwargs)
+
+        GPUModelRunner._prepare_inputs = _wrapped_prepare_inputs
+
     def _wrapped_execute_model(self, scheduler_output, *args, **kwargs):
         rt: Optional[VLLMXMonitorRuntime] = getattr(self, "xmonitor_runtime", None)
         if rt is not None:
@@ -387,7 +486,11 @@ def _patch_gpu_model_runner(gmr_mod: Any) -> None:
             if tot > 0:
                 rt._ensure_capture_capacity(tot)
 
-        res = _orig_execute_model(self, scheduler_output, *args, **kwargs)
+        self._xmonitor_cur_sched_out = scheduler_output
+        try:
+            res = _orig_execute_model(self, scheduler_output, *args, **kwargs)
+        finally:
+            self._xmonitor_cur_sched_out = None
 
         if rt is not None:
             finished_ids = getattr(scheduler_output, "finished_req_ids", None)
@@ -407,13 +510,18 @@ def _patch_gpu_model_runner(gmr_mod: Any) -> None:
 
                 reqs_map = getattr(self, "requests", None) or {}
                 prompt_ids_by_req: Dict[str, Any] = {}
+                disabled_reqs: set[str] = set()
                 for rid in req_ids:
-                    if rid not in rt._req_prompt_ids:
-                        st = reqs_map.get(rid)
-                        if st is not None:
+                    st = reqs_map.get(rid)
+                    if st is not None:
+                        if rid not in rt._req_prompt_ids:
                             pids = getattr(st, "prompt_token_ids", None)
                             if pids is not None:
                                 prompt_ids_by_req[rid] = pids
+                        sp = getattr(st, "sampling_params", None)
+                        ea = getattr(sp, "extra_args", None) if sp is not None else None
+                        if isinstance(ea, dict) and ea.get("__x_monitor_disabled__"):
+                            disabled_reqs.add(rid)
 
                 cg_used = False
                 ems = getattr(self, "execute_model_state", None)
@@ -434,33 +542,52 @@ def _patch_gpu_model_runner(gmr_mod: Any) -> None:
                     prompt_token_ids_by_req=prompt_ids_by_req,
                     finished_req_ids=finished_ids,
                     cudagraph_captured=cg_used,
+                    disabled_req_ids=disabled_reqs or None,
                 )
         return res
 
     GPUModelRunner.load_model = _wrapped_load_model
     GPUModelRunner.execute_model = _wrapped_execute_model
 
-    # Multi-process TP>1 support: piggyback mid-stream updates onto ModelRunnerOutput on rank 0
+    # Decode-time logit stats capture (for fusion monitors) + multi-process TP>1 stream updates
     if hasattr(GPUModelRunner, "sample_tokens"):
         _orig_sample_tokens = GPUModelRunner.sample_tokens
 
         def _wrapped_sample_tokens(self, grammar_output, *args, **kwargs):
-            out = _orig_sample_tokens(self, grammar_output, *args, **kwargs)
             rt: Optional[VLLMXMonitorRuntime] = getattr(self, "xmonitor_runtime", None)
-            if rt is not None and out is not None and getattr(rt, "_multiproc_mode", False):
-                req_ids = getattr(out, "req_ids", None)
-                if req_ids:
-                    snaps: Dict[str, Dict[str, Any]] = {}
-                    for rid in req_ids:
-                        if rt.should_emit_stream_update(rid):
-                            p = rt.snapshot_request(rid)
-                            if p is not None:
-                                snaps[rid] = p
-                    if snaps:
-                        try:
-                            setattr(out, "_xmonitor_stream_updates", snaps)
-                        except Exception:
-                            pass
+            logits_snap = None
+            req_ids_snap: Optional[list[str]] = None
+            if rt is not None and rt.needs_logit_feats:
+                ems = getattr(self, "execute_model_state", None)
+                if ems is not None:
+                    logits_snap = getattr(ems, "logits", None)
+                    ib = getattr(self, "input_batch", None)
+                    if ib is not None and logits_snap is not None:
+                        num_reqs = int(getattr(ib, "num_reqs", 0) or 0)
+                        req_ids_snap = list(ib.req_ids[:num_reqs])
+
+            out = _orig_sample_tokens(self, grammar_output, *args, **kwargs)
+
+            if rt is not None and out is not None:
+                if logits_snap is not None and req_ids_snap:
+                    sampled = getattr(out, "sampled_token_ids", None)
+                    if sampled is not None:
+                        rt.record_sampled_logit_feats(req_ids_snap, logits_snap, sampled)
+                if getattr(rt, "_multiproc_mode", False):
+                    mro = getattr(out, "model_runner_output", out)
+                    req_ids = getattr(mro, "req_ids", None)
+                    if req_ids:
+                        snaps: Dict[str, Dict[str, Any]] = {}
+                        for rid in req_ids:
+                            if rt.should_emit_stream_update(rid):
+                                p = rt.snapshot_request(rid)
+                                if p is not None:
+                                    snaps[rid] = p
+                        if snaps:
+                            try:
+                                setattr(mro, "_xmonitor_stream_updates", snaps)
+                            except Exception:
+                                pass
             return out
 
         GPUModelRunner.sample_tokens = _wrapped_sample_tokens
@@ -668,11 +795,10 @@ def _patch_openai_chat(chat_mod: Any, proto_mod: Any) -> None:
     if proto_mod is not None:
         for cls_name in ("ChatCompletionResponse", "ChatCompletionStreamResponse"):
             _patch_protocol_model(getattr(proto_mod, cls_name, None))
-        _patch_protocol_model(
-            getattr(proto_mod, "ChatCompletionRequest", None),
-            field_name="x_monitor",
-            field_type=Any,
-        )
+        chat_req_cls = getattr(proto_mod, "ChatCompletionRequest", None)
+        _patch_protocol_model(chat_req_cls, field_name="x_monitor", field_type=Any)
+        _patch_protocol_model(chat_req_cls, field_name="x_steer", field_type=Any)
+        _patch_request_to_sampling_params(chat_req_cls)
 
     ServingChat = getattr(chat_mod, "OpenAIServingChat", None) if chat_mod is not None else None
     if ServingChat is None or getattr(ServingChat, "_xmonitor_vllm_wrapped", False):
@@ -807,11 +933,10 @@ def _patch_openai_completion(comp_mod: Any, proto_mod: Any) -> None:
     if proto_mod is not None:
         for cls_name in ("CompletionResponse", "CompletionStreamResponse"):
             _patch_protocol_model(getattr(proto_mod, cls_name, None))
-        _patch_protocol_model(
-            getattr(proto_mod, "CompletionRequest", None),
-            field_name="x_monitor",
-            field_type=Any,
-        )
+        comp_req_cls = getattr(proto_mod, "CompletionRequest", None)
+        _patch_protocol_model(comp_req_cls, field_name="x_monitor", field_type=Any)
+        _patch_protocol_model(comp_req_cls, field_name="x_steer", field_type=Any)
+        _patch_request_to_sampling_params(comp_req_cls)
 
     ServingComp = getattr(comp_mod, "OpenAIServingCompletion", None) if comp_mod is not None else None
     if ServingComp is None or getattr(ServingComp, "_xmonitor_vllm_wrapped", False):
