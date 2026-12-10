@@ -167,7 +167,7 @@ def _compute_batch_logit_feats(logits: torch.Tensor, token_ids: torch.Tensor) ->
     idx = idx.clamp(0, max(0, v - 1))
     tok_lp = log_probs.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
     tok_p = torch.exp(tok_lp.clamp(min=-40.0))
-    ent = -(probs * log_probs).sum(dim=-1)
+    ent = (-(probs * log_probs.clamp(min=-100.0)).sum(dim=-1)).clamp(min=0.0)
     if v >= 2:
         top2 = torch.topk(x, k=2, dim=-1).values
         margin = (top2[:, 0] - top2[:, 1]).abs()
