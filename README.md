@@ -19,11 +19,10 @@ pip install --no-deps \
 ```bash
 xmonitor-vllm status
 
-# Run multiple independent monitors (different architectures & layers — engine taps the union once):
+# Run one or more monitors across arbitrary layer subsets:
 xmonitor-vllm serve Qwen/Qwen3.8-27B \
   --language-model-only \
-  --xmonitor safety=./bank.pt \
-  --xmonitor persona=./persona_dist.pt \
+  --xmonitor bank=./bank.pt \
   --xmonitor gru=./my_gru.py:MyGRUMonitor@./gru_weights.pt \
   --xmonitor-stream-interval 16 \
   --port 30000
@@ -37,7 +36,7 @@ xmonitor-vllm serve Qwen/Qwen3.8-27B \
 - Routes mixed prefill/APC/decode batches into `MultiProbeBank` and syncs `reset_prefix_cache()` (`0.0000` cold-vs-warm APC diff on 4B).
 - Carries payloads across ZMQ/`msgspec` via `EngineCoreOutput.kv_transfer_params` (and strips the internal key before returning responses), with Worker RPCs for TP>1.
 
-On `Qwen3.8-27B` with 34 classifiers active (`vllm 0.22.1`, `c=8`, CUDA Graphs ON, NVIDIA GB10): `32.03` vs `32.38 tok/s` stock (`+1.08%`), `0.421 ms` readout.
+In 3-block sustained `c=8` benchmarks on `Qwen3.8-27B` BF16 (`vllm 0.22.1`, CUDA Graphs on, NVIDIA GB10, [xmonitor-bench](https://github.com/computebound/xmonitor-bench)): `32.37` (32 probes) and `32.46` (128 probes) vs. `33.08 tok/s` stock (`-1.9%` to `-2.2%`).
 
 ## Tests
 
